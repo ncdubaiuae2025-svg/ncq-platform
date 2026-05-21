@@ -1,35 +1,75 @@
 // ======================================================
-// server-complete.js - NCQ Platform الكامل
-// يشمل: API، Admin Panel، User Panel، Entity Panel (قاعدة)
+// server-complete.js - NCQ Platform (Final)
+// شامل: API, Admin Panel, User Panel, Auto DB Initialization
 // ======================================================
 
 const express = require('express');
 const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const axios = require('axios');
+const fs = require('fs');
+const path = require('path');
 
 const app = express();
 app.use(express.json());
 
-// ==================== إعدادات قاعدة البيانات ====================
+// ==================== قراءة متغيرات البيئة ====================
+const DATABASE_URL = process.env.DATABASE_URL;
+const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_change_me';
+const PORT = process.env.PORT || 3000;
+
+if (!DATABASE_URL) {
+    console.error('❌ DATABASE_URL environment variable is not set.');
+    process.exit(1);
+}
+
+// ==================== اتصال قاعدة البيانات ====================
 const pool = new Pool({
-    host: '127.0.0.1',
-    port: 5432,
-    database: 'clan_platform_final',
-    user: 'postgres',
-    password: 'clan12',
+    connectionString: DATABASE_URL,
+    ssl: { rejectUnauthorized: false } // ضروري لـ Render
 });
 
-const JWT_SECRET = 'ncq_master_secret_2025';
+// ==================== دالة تهيئة قاعدة البيانات (إنشاء الجداول تلقائياً) ====================
+async function initializeDatabase() {
+    try {
+        // التحقق من وجود جدول persons (كجدول أساسي)
+        const res = await pool.query(`
+            SELECT EXISTS (
+                SELECT FROM information_schema.tables 
+                WHERE table_schema = 'public' AND table_name = 'persons'
+            );
+        `);
+        if (res.rows[0].exists) {
+            console.log('✅ Database schema already exists. Skipping initialization.');
+            return;
+        }
 
-// دوال مساعدة
-function generateToken(userId, personId, tribalCode, role, entityId = null) {
-    return jwt.sign({ user_id: userId, person_id: personId, tribal_code: tribalCode, role, entity_id: entityId }, JWT_SECRET, { expiresIn: '7d' });
+        console.log('🔄 Database schema not found. Creating tables from schema.sql...');
+
+        // قراءة ملف schema.sql من نفس المجلد
+        const schemaPath = path.join(__dirname, 'schema.sql');
+        if (!fs.existsSync(schemaPath)) {
+            throw new Error(`schema.sql not found at ${schemaPath}`);
+        }
+        const schemaSQL = fs.readFileSync(schemaPath, 'utf8');
+
+        // تنفيذ السكريبت (إنشاء الجداول)
+        await pool.query(schemaSQL);
+        console.log('✅ Database tables created successfully.');
+    } catch (err) {
+        console.error('❌ Error initializing database:', err.message);
+        // لا نوقف الخادم، لكن نلقي الخطأ لظهوره في logs
+    }
+}
+
+// ==================== دوال مساعدة ====================
+function generateToken(userId, personId, tribalCode, role) {
+    return jwt.sign({ user_id: userId, person_id: personId, tribal_code: tribalCode, role }, JWT_SECRET, { expiresIn: '7d' });
 }
 
 const verifyToken = async (req, res, next) => {
-    const token = req.headers.authorization?.split(' ')[1];
+    const authHeader = req.headers.authorization;
+    const token = authHeader && authHeader.split(' ')[1];
     if (!token) return res.status(401).json({ error: 'Unauthorized' });
     try {
         req.user = jwt.verify(token, JWT_SECRET);
@@ -44,28 +84,45 @@ const verifyAdmin = async (req, res, next) => {
     });
 };
 
-// ==================== 1. مسارات المصادقة العامة ====================
+// ==================== مسارات المصادقة (عامة) ====================
 app.post('/api/auth/register', async (req, res) => {
     const { first_name, last_name, email, password, gender } = req.body;
-    if (!first_name || !last_name || !email || !password) return res.status(400).json({ error: 'Missing fields' });
+    if (!first_name || !last_name || !email || !password) {
+        return res.status(400).json({ error: 'Missing required fields' });
+    }
     try {
         const hashed = await bcrypt.hash(password, 10);
-        const personRes = await pool.query(`INSERT INTO persons (first_name, last_name, email, gender) VALUES ($1,$2,$3,$4) RETURNING person_id`, [first_name, last_name, email, gender || 'M']);
+        const personRes = await pool.query(
+            `INSERT INTO persons (first_name, last_name, email, gender) VALUES ($1,$2,$3,$4) RETURNING person_id`,
+            [first_name, last_name, email, gender || 'M']
+        );
         const personId = personRes.rows[0].person_id;
-        const role = (email === 'admin@ncq.com' && (await pool.query(`SELECT COUNT(*) FROM users`)).rows[0].count === 0) ? 'admin' : 'member';
-        await pool.query(`INSERT INTO users (person_id, email, password_hash, role) VALUES ($1,$2,$3,$4)`, [personId, email, hashed, role]);
-        await pool.query(`INSERT INTO wallet_assets (person_id, asset_code, balance) VALUES ($1, 'NCQ', 0)`, [personId]);
-        // إضافة الأصول المعروضة افتراضياً للمستخدم الجديد
-        await pool.query(`INSERT INTO user_displayed_assets (user_id, asset_code, display_order) VALUES ((SELECT user_id FROM users WHERE person_id=$1), 'NCQ', 0), ((SELECT user_id FROM users WHERE person_id=$1), 'USD', 1)`, [personId]);
-        res.status(201).json({ message: 'Registered', role });
-    } catch (err) { res.status(500).json({ error: err.message }); }
+        // أول مستخدم يصبح admin (اختياري، يمكن تعديله)
+        const role = (await pool.query(`SELECT COUNT(*) FROM users`)).rows[0].count === 0 ? 'admin' : 'member';
+        await pool.query(
+            `INSERT INTO users (person_id, email, password_hash, role) VALUES ($1,$2,$3,$4)`,
+            [personId, email, hashed, role]
+        );
+        await pool.query(
+            `INSERT INTO wallet_assets (person_id, asset_code, balance) VALUES ($1, 'NCQ', 0)`,
+            [personId]
+        );
+        res.status(201).json({ message: 'Registered successfully', role });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ error: err.message });
+    }
 });
 
 app.post('/api/auth/login', async (req, res) => {
     const { email, password } = req.body;
     try {
-        const userRes = await pool.query(`SELECT u.user_id, u.password_hash, u.role, p.person_id, p.first_name, p.last_name FROM users u JOIN persons p ON u.person_id = p.person_id WHERE u.email = $1`, [email]);
-        if (!userRes.rows.length) return res.status(401).json({ error: 'Invalid credentials' });
+        const userRes = await pool.query(
+            `SELECT u.user_id, u.password_hash, u.role, p.person_id, p.first_name, p.last_name 
+             FROM users u JOIN persons p ON u.person_id = p.person_id WHERE u.email = $1`,
+            [email]
+        );
+        if (userRes.rows.length === 0) return res.status(401).json({ error: 'Invalid credentials' });
         const user = userRes.rows[0];
         const valid = await bcrypt.compare(password, user.password_hash);
         if (!valid) return res.status(401).json({ error: 'Invalid credentials' });
@@ -75,7 +132,7 @@ app.post('/api/auth/login', async (req, res) => {
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ==================== 2. مسارات المستخدم العادي (محفظة، تحويل، أصول معروضة) ====================
+// ==================== مسارات المستخدم العادي ====================
 app.get('/api/profile', verifyToken, async (req, res) => {
     const result = await pool.query(`SELECT first_name, last_name, email FROM persons WHERE person_id = $1`, [req.user.person_id]);
     if (!result.rows.length) return res.status(404).json({ error: 'Not found' });
@@ -100,7 +157,10 @@ app.post('/api/transfer', verifyToken, async (req, res) => {
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
-        const recipient = await client.query(`SELECT person_id FROM persons WHERE person_id = (SELECT person_id FROM tribal_timeline WHERE tribal_code = $1 AND valid_until IS NULL)`, [to_tribal_code]);
+        const recipient = await client.query(
+            `SELECT person_id FROM persons WHERE person_id = (SELECT person_id FROM tribal_timeline WHERE tribal_code = $1 AND valid_until IS NULL)`,
+            [to_tribal_code]
+        );
         if (!recipient.rows.length) return res.status(404).json({ error: 'Recipient not found' });
         const fromId = req.user.person_id, toId = recipient.rows[0].person_id;
         const senderBalance = await client.query(`SELECT balance FROM wallet_assets WHERE person_id = $1 AND asset_code = $2 FOR UPDATE`, [fromId, asset_code]);
@@ -121,7 +181,10 @@ app.get('/api/user/displayed-assets', verifyToken, async (req, res) => {
 
 app.post('/api/user/displayed-assets', verifyToken, async (req, res) => {
     const { asset_code } = req.body;
-    await pool.query(`INSERT INTO user_displayed_assets (user_id, asset_code, display_order) VALUES ($1, $2, (SELECT COALESCE(MAX(display_order),0)+1 FROM user_displayed_assets WHERE user_id=$1)) ON CONFLICT DO NOTHING`, [req.user.user_id, asset_code]);
+    await pool.query(
+        `INSERT INTO user_displayed_assets (user_id, asset_code, display_order) VALUES ($1, $2, (SELECT COALESCE(MAX(display_order),0)+1 FROM user_displayed_assets WHERE user_id=$1)) ON CONFLICT DO NOTHING`,
+        [req.user.user_id, asset_code]
+    );
     res.json({ message: 'Added' });
 });
 
@@ -130,7 +193,7 @@ app.delete('/api/user/displayed-assets/:asset_code', verifyToken, async (req, re
     res.json({ message: 'Removed' });
 });
 
-// ==================== 3. شراء وبيع الذهب والفضة ====================
+// ==================== شراء وبيع الذهب والفضة ====================
 app.post('/api/trade/metal', verifyToken, async (req, res) => {
     const { metal_code, currency_code, operation, quantity } = req.body;
     if (!['XAU','XAG'].includes(metal_code)) return res.status(400).json({ error: 'Invalid metal' });
@@ -160,7 +223,7 @@ app.post('/api/trade/metal', verifyToken, async (req, res) => {
     finally { client.release(); }
 });
 
-// ==================== 4. الأسهم (إصدار، شراء، عرض) ====================
+// ==================== الأسهم ====================
 app.get('/api/stock/available', async (req, res) => {
     const stocks = await pool.query(`
         SELECT s.asset_code, a.asset_name, s.company_entity_id, e.name AS company_name, s.available_shares, s.price_per_share, s.currency
@@ -174,12 +237,19 @@ app.get('/api/stock/available', async (req, res) => {
 
 app.post('/api/stock/issuance', verifyToken, async (req, res) => {
     const { company_entity_id, asset_code, total_shares, price_per_share, currency } = req.body;
-    // التحقق من أن المستخدم هو مالك الشركة أو أدمن
     const ownerCheck = await pool.query(`SELECT person_id FROM entities WHERE entity_id = $1`, [company_entity_id]);
     if (ownerCheck.rows[0]?.person_id !== req.user.person_id && req.user.role !== 'admin')
         return res.status(403).json({ error: 'Not authorized' });
-    await pool.query(`INSERT INTO assets_base (asset_code, asset_name, category_id, issuer_entity_id, is_tradable, is_basic_share) VALUES ($1, $2, (SELECT category_id FROM asset_categories WHERE category_name='stock'), $3, true, true) ON CONFLICT DO NOTHING`, [asset_code, `Shares of ${company_entity_id}`, company_entity_id]);
-    await pool.query(`INSERT INTO stock_issuance (company_entity_id, asset_code, total_shares, available_shares, price_per_share, currency, status) VALUES ($1,$2,$3,$3,$4,$5,'active') ON CONFLICT (asset_code) DO UPDATE SET total_shares = EXCLUDED.total_shares, available_shares = EXCLUDED.available_shares`, [company_entity_id, asset_code, total_shares, price_per_share, currency]);
+    await pool.query(
+        `INSERT INTO assets_base (asset_code, asset_name, category_id, issuer_entity_id, is_tradable, is_basic_share) 
+         VALUES ($1, $2, (SELECT category_id FROM asset_categories WHERE category_name='stock'), $3, true, true) ON CONFLICT DO NOTHING`,
+        [asset_code, `Shares of ${company_entity_id}`, company_entity_id]
+    );
+    await pool.query(
+        `INSERT INTO stock_issuance (company_entity_id, asset_code, total_shares, available_shares, price_per_share, currency, status) 
+         VALUES ($1,$2,$3,$3,$4,$5,'active') ON CONFLICT (asset_code) DO UPDATE SET total_shares = EXCLUDED.total_shares, available_shares = EXCLUDED.available_shares`,
+        [company_entity_id, asset_code, total_shares, price_per_share, currency]
+    );
     res.json({ message: 'Issuance created' });
 });
 
@@ -204,7 +274,7 @@ app.post('/api/stock/buy', verifyToken, async (req, res) => {
     finally { client.release(); }
 });
 
-// ==================== 5. إدارة الكيانات (للشركات والفروع) ====================
+// ==================== إدارة الكيانات (الشركات والفروع) ====================
 app.post('/api/entities', verifyToken, async (req, res) => {
     const { entity_type_code, sector_code, name, legal_name, tax_number, registration_number, parent_entity_id } = req.body;
     try {
@@ -217,7 +287,10 @@ app.post('/api/entities', verifyToken, async (req, res) => {
             if (sectorRes.rows.length) sector_id = sectorRes.rows[0].sector_id;
         }
         // توليد entity_code مبسط
-        const codeRes = await pool.query(`SELECT 'NCQ.' || UPPER($1) || '.' || LPAD(COALESCE(MAX(CAST(split_part(entity_code, '.', 3) AS INTEGER)), 0)::TEXT, 5, '0') AS code FROM entities WHERE entity_code LIKE 'NCQ.' || UPPER($1) || '.%'`, [entity_type_code]);
+        const codeRes = await pool.query(
+            `SELECT 'NCQ.' || UPPER($1) || '.' || LPAD(COALESCE(MAX(CAST(split_part(entity_code, '.', 3) AS INTEGER)), 0)::TEXT, 5, '0') AS code FROM entities WHERE entity_code LIKE 'NCQ.' || UPPER($1) || '.%'`,
+            [entity_type_code]
+        );
         const entity_code = codeRes.rows[0].code;
         const result = await pool.query(
             `INSERT INTO entities (entity_type_id, sector_id, person_id, parent_entity_id, name, legal_name, tax_number, registration_number, entity_code, is_active)
@@ -228,13 +301,19 @@ app.post('/api/entities', verifyToken, async (req, res) => {
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ==================== 6. المنتجات والدفعات والبيع (مختصر) ====================
+// ==================== المنتجات والدفعات والبيع ====================
 app.post('/api/products', verifyToken, async (req, res) => {
     const { name, gtin, unit, default_price, manufacturer_entity_id } = req.body;
     try {
-        const skuRes = await pool.query(`SELECT 'NCQ.' || COALESCE((SELECT manufacturer_code FROM entities WHERE entity_id=$1), 'UNKNOWN') || '.' || LPAD(COALESCE(MAX(CAST(split_part(sku, '.', 3) AS INTEGER)), 0)::TEXT, 5, '0') AS sku FROM inventory_items WHERE sku LIKE 'NCQ.' || (SELECT manufacturer_code FROM entities WHERE entity_id=$1) || '.%'`, [manufacturer_entity_id]);
+        const skuRes = await pool.query(
+            `SELECT 'NCQ.' || COALESCE((SELECT manufacturer_code FROM entities WHERE entity_id=$1), 'UNKNOWN') || '.' || LPAD(COALESCE(MAX(CAST(split_part(sku, '.', 3) AS INTEGER)), 0)::TEXT, 5, '0') AS sku FROM inventory_items WHERE sku LIKE 'NCQ.' || (SELECT manufacturer_code FROM entities WHERE entity_id=$1) || '.%'`,
+            [manufacturer_entity_id]
+        );
         const sku = skuRes.rows[0].sku;
-        const result = await pool.query(`INSERT INTO inventory_items (sku, name, gtin, unit, default_price, manufacturer_entity_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING item_id, sku`, [sku, name, gtin, unit, default_price, manufacturer_entity_id]);
+        const result = await pool.query(
+            `INSERT INTO inventory_items (sku, name, gtin, unit, default_price, manufacturer_entity_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING item_id, sku`,
+            [sku, name, gtin, unit, default_price, manufacturer_entity_id]
+        );
         res.status(201).json(result.rows[0]);
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -248,8 +327,14 @@ app.post('/api/batches', verifyToken, async (req, res) => {
         const branchCode = branchRes.rows[0].code;
         const dateStr = production_date.replace(/-/g, '');
         const internalCode = `${itemSku}.${branchCode}.${dateStr}.001`;
-        await pool.query(`INSERT INTO batches (item_id, manufacturer_entity_id, producing_branch_id, batch_number, internal_batch_code, production_date, expiry_date, quantity_produced, unit) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [item_id, manufacturer_entity_id, producing_branch_id, batch_number, internalCode, production_date, expiry_date, quantity_produced, unit]);
-        await pool.query(`INSERT INTO inventory_balances (item_id, entity_id, quantity) VALUES ($1, $2, $3) ON CONFLICT (item_id, entity_id, location_id) DO UPDATE SET quantity = inventory_balances.quantity + EXCLUDED.quantity`, [item_id, producing_branch_id, quantity_produced]);
+        await pool.query(
+            `INSERT INTO batches (item_id, manufacturer_entity_id, producing_branch_id, batch_number, internal_batch_code, production_date, expiry_date, quantity_produced, unit) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+            [item_id, manufacturer_entity_id, producing_branch_id, batch_number, internalCode, production_date, expiry_date, quantity_produced, unit]
+        );
+        await pool.query(
+            `INSERT INTO inventory_balances (item_id, entity_id, quantity) VALUES ($1, $2, $3) ON CONFLICT (item_id, entity_id, location_id) DO UPDATE SET quantity = inventory_balances.quantity + EXCLUDED.quantity`,
+            [item_id, producing_branch_id, quantity_produced]
+        );
         res.json({ message: 'Batch added' });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -261,11 +346,20 @@ app.post('/api/sell', verifyToken, async (req, res) => {
         await client.query('BEGIN');
         let total = 0;
         for (const it of items) total += it.quantity * it.unit_price;
-        const transRes = await client.query(`INSERT INTO transactions (transaction_type, from_entity_id, to_entity_id, transaction_date, total_amount, currency, status) VALUES ('sale', $1, $2, $3, $4, 'USD', 'posted') RETURNING transaction_id`, [from_entity_id, to_entity_id, transaction_date, total]);
+        const transRes = await client.query(
+            `INSERT INTO transactions (transaction_type, from_entity_id, to_entity_id, transaction_date, total_amount, currency, status) VALUES ('sale', $1, $2, $3, $4, 'USD', 'posted') RETURNING transaction_id`,
+            [from_entity_id, to_entity_id, transaction_date, total]
+        );
         const transaction_id = transRes.rows[0].transaction_id;
         for (const it of items) {
-            await client.query(`INSERT INTO transaction_lines (transaction_id, item_id, batch_id, quantity, unit_price) VALUES ($1,$2,$3,$4,$5)`, [transaction_id, it.item_id, it.batch_id, it.quantity, it.unit_price]);
-            await client.query(`UPDATE inventory_balances SET quantity = quantity - $1 WHERE item_id = $2 AND entity_id = $3`, [it.quantity, it.item_id, from_entity_id]);
+            await client.query(
+                `INSERT INTO transaction_lines (transaction_id, item_id, batch_id, quantity, unit_price) VALUES ($1,$2,$3,$4,$5)`,
+                [transaction_id, it.item_id, it.batch_id, it.quantity, it.unit_price]
+            );
+            await client.query(
+                `UPDATE inventory_balances SET quantity = quantity - $1 WHERE item_id = $2 AND entity_id = $3`,
+                [it.quantity, it.item_id, from_entity_id]
+            );
         }
         await client.query('COMMIT');
         res.json({ message: 'Sale completed', total });
@@ -273,17 +367,23 @@ app.post('/api/sell', verifyToken, async (req, res) => {
     finally { client.release(); }
 });
 
-// ==================== 7. مسارات الإدارة (لمجلس الأمناء) ====================
+// ==================== مسارات الإدارة (لمجلس الأمناء) ====================
 app.get('/api/admin/users', verifyAdmin, async (req, res) => {
-    const users = await pool.query(`SELECT u.user_id, u.email, u.role, u.is_active, p.first_name, p.last_name, (SELECT tribal_code FROM tribal_timeline WHERE person_id = p.person_id AND valid_until IS NULL) AS tribal_code FROM users u JOIN persons p ON u.person_id = p.person_id`);
+    const users = await pool.query(`
+        SELECT u.user_id, u.email, u.role, u.is_active, p.first_name, p.last_name,
+               (SELECT tribal_code FROM tribal_timeline WHERE person_id = p.person_id AND valid_until IS NULL) AS tribal_code
+        FROM users u JOIN persons p ON u.person_id = p.person_id
+    `);
     res.json(users.rows);
 });
+
 app.patch('/api/admin/users/:userId/role', verifyAdmin, async (req, res) => {
     const { role } = req.body;
     if (!['member','admin'].includes(role)) return res.status(400).json({ error: 'Invalid role' });
     await pool.query(`UPDATE users SET role = $1 WHERE user_id = $2`, [role, req.params.userId]);
     res.json({ message: 'Role updated' });
 });
+
 app.patch('/api/admin/users/:userId/toggle', verifyAdmin, async (req, res) => {
     const user = await pool.query(`SELECT is_active FROM users WHERE user_id = $1`, [req.params.userId]);
     if (!user.rows.length) return res.status(404).json({ error: 'User not found' });
@@ -295,38 +395,33 @@ app.get('/api/admin/currencies', verifyAdmin, async (req, res) => {
     const currencies = await pool.query(`SELECT * FROM currencies ORDER BY currency_code`);
     res.json(currencies.rows);
 });
+
 app.post('/api/admin/currencies', verifyAdmin, async (req, res) => {
     const { currency_code, currency_name, symbol, decimal_places, source_type, api_url } = req.body;
     if (!currency_code || !currency_name || !source_type) return res.status(400).json({ error: 'Missing fields' });
-    await pool.query(`INSERT INTO currencies (currency_code, currency_name, symbol, decimal_places, source_type, api_url, is_active) VALUES ($1,$2,$3,$4,$5,$6,true)`, [currency_code, currency_name, symbol, decimal_places, source_type, api_url]);
+    await pool.query(
+        `INSERT INTO currencies (currency_code, currency_name, symbol, decimal_places, source_type, api_url, is_active) VALUES ($1,$2,$3,$4,$5,$6,true)`,
+        [currency_code, currency_name, symbol, decimal_places, source_type, api_url]
+    );
     res.status(201).json({ message: 'Currency added' });
 });
+
 app.post('/api/admin/exchange-rate/manual', verifyAdmin, async (req, res) => {
     const { from_currency, to_currency, rate } = req.body;
-    await pool.query(`INSERT INTO exchange_rates (from_currency, to_currency, rate, effective_date, source) VALUES ($1,$2,$3,CURRENT_DATE,'manual') ON CONFLICT (from_currency, to_currency, effective_date) DO UPDATE SET rate = EXCLUDED.rate`, [from_currency, to_currency, rate]);
+    await pool.query(
+        `INSERT INTO exchange_rates (from_currency, to_currency, rate, effective_date, source) VALUES ($1,$2,$3,CURRENT_DATE,'manual') ON CONFLICT (from_currency, to_currency, effective_date) DO UPDATE SET rate = EXCLUDED.rate`,
+        [from_currency, to_currency, rate]
+    );
     res.json({ message: 'Rate updated' });
 });
-app.post('/api/admin/fetch-rate/:currency', verifyAdmin, async (req, res) => {
-    const { currency } = req.params;
-    const curr = await pool.query(`SELECT api_url FROM currencies WHERE currency_code = $1 AND source_type = 'api'`, [currency]);
-    if (!curr.rows.length || !curr.rows[0].api_url) return res.status(400).json({ error: 'No API URL' });
-    try {
-        const response = await axios.get(curr.rows[0].api_url);
-        let rate = response.data.rates?.[currency] || response.data[currency];
-        if (!rate) throw new Error('Rate not found');
-        await pool.query(`INSERT INTO exchange_rates (from_currency, to_currency, rate, effective_date, source) VALUES ('USD', $1, $2, CURRENT_DATE, 'api') ON CONFLICT (from_currency, to_currency, effective_date) DO UPDATE SET rate = EXCLUDED.rate`, [currency, rate]);
-        res.json({ message: 'Rate fetched', rate });
-    } catch (err) { res.status(500).json({ error: err.message }); }
-});
+
 app.get('/api/admin/stats', verifyAdmin, async (req, res) => {
     const usersCount = await pool.query(`SELECT COUNT(*) FROM users`);
     const totalNCQ = await pool.query(`SELECT SUM(balance) FROM wallet_assets WHERE asset_code='NCQ'`);
     res.json({ users: parseInt(usersCount.rows[0].count), totalNCQ: parseFloat(totalNCQ.rows[0].sum || 0) });
 });
 
-// ==================== 8. واجهات HTML المدمجة (Admin Panel + User Panel) ====================
-// نستخدم express.static لخدمة الملفات الثابتة (يمكن وضع ملفات html منفصلة لاحقاً)
-// لكن سنقوم بتضمين HTML مبسط هنا للاختبار السريع
+// ==================== واجهة أمامية مدمجة ====================
 app.get('/', (req, res) => {
     res.send(`
 <!DOCTYPE html>
@@ -346,7 +441,7 @@ button{background:#2563eb;color:white;cursor:pointer;}
 <div id="loginView">
     <input type="email" id="email" placeholder="البريد الإلكتروني" value="admin@ncq.com">
     <input type="password" id="password" placeholder="كلمة المرور" value="123456">
-    <div class="flex"><button onclick="register()">تسجيل جديد</button><button onclick="login()">تسجيل دخول</button></div>
+    <div><button onclick="register()">تسجيل جديد</button> <button onclick="login()">تسجيل دخول</button></div>
     <div id="msg" class="error"></div>
 </div>
 <div id="appView" style="display:none;">
@@ -409,14 +504,13 @@ async function toggleUser(id){await call('/admin/users/'+id+'/toggle','PATCH');s
 async function changeRole(id,newRole){await call('/admin/users/'+id+'/role','PATCH',{role:newRole});showAdminUsers();}
 async function showAdminCurrencies(){
     const currencies=await call('/admin/currencies','GET');
-    let html='<h2>💱 العملات</h2><table border="1"><tr><th>الرمز</th><th>الاسم</th><th>المصدر</th><th>الحالة</th><th>تحديث</th></tr>';
+    let html='<h2>💱 العملات</h2><table border="1"><tr><th>الرمز</th><th>الاسم</th><th>المصدر</th><th>الحالة</th></tr>';
     for(const c of currencies){
-        html+='<tr><td>'+c.currency_code+'</td><td>'+c.currency_name+'</td><td>'+c.source_type+'</td><td>'+(c.is_active?'نشط':'غير نشط')+'</td><td>'+(c.source_type==='api'?('<button onclick="fetchRate(\''+c.currency_code+'\')">جلب السعر</button>'):'يدوي')+'</td></tr>';
+        html+='<tr><td>'+c.currency_code+'</td><td>'+c.currency_name+'</td><td>'+c.source_type+'</td><td>'+(c.is_active?'نشط':'غير نشط')+'</td></tr>';
     }
     html+='</table><hr><h3>إضافة عملة جديدة</h3><input id="newCode" placeholder="رمز (مثل IQD)"><input id="newName" placeholder="الاسم"><select id="newSource"><option value="manual">يدوي</option><option value="api">API</option></select><input id="newApiUrl" placeholder="رابط API (إن وجد)"><button onclick="addCurrency()">إضافة</button>';
     document.getElementById('content').innerHTML=html;
 }
-async function fetchRate(curr){await call('/admin/fetch-rate/'+curr,'POST');alert('تم تحديث السعر');showAdminCurrencies();}
 async function addCurrency(){
     const code=document.getElementById('newCode').value.toUpperCase();
     const name=document.getElementById('newName').value;
@@ -426,7 +520,6 @@ async function addCurrency(){
     await call('/admin/currencies','POST',{currency_code:code,currency_name:name,symbol:'',decimal_places:2,source_type:source,api_url:apiUrl});
     alert('تمت الإضافة');showAdminCurrencies();
 }
-// دوال المستخدم العادي
 async function showUserDashboard(){
     const assets=await call('/wallet/assets?displayed_only=false','GET');
     let html='<h2>💰 محفظتي</h2><pre>'+JSON.stringify(assets,null,2)+'</pre><button onclick="showUserDisplayedAssets()">إدارة الأصول المعروضة</button>';
@@ -491,5 +584,7 @@ window.onload=()=>{if(localStorage.getItem('token')) login();};
     `);
 });
 
-const PORT = 3000;
-app.listen(PORT, () => console.log(`✅ NCQ Complete Server running on http://127.0.0.1:${PORT}`));
+// ==================== تشغيل الخادم ====================
+initializeDatabase().then(() => {
+    app.listen(PORT, () => console.log(`✅ NCQ Complete Server running on port ${PORT}`));
+});
